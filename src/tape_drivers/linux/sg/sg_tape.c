@@ -52,8 +52,10 @@
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <stdbool.h>
 #include <sys/ioctl.h>
 
+#include "libltfs/ltfs_error.h"
 #include "ltfs_copyright.h"
 #include "libltfs/ltfslogging.h"
 #include "libltfs/fs.h"
@@ -104,6 +106,7 @@ struct sg_global_data global_data;
 #define MAX_RETRY          (100)
 
 #define MAX_TAKE_DUMP_ATTEMPTS (10)
+#define POR_MAX_RETRIES (3)
 
 /* Forward references (For keep function order to struct tape_ops) */
 int sg_readpos(void *device, struct tc_position *pos);
@@ -112,7 +115,7 @@ int sg_space(void *device, size_t count, TC_SPACE_TYPE type, struct tc_position 
 int sg_logsense(void *device, const uint8_t page, const uint8_t subpage, unsigned char *buf, const size_t size);
 int sg_modesense(void *device, const unsigned char page, const TC_MP_PC_TYPE pc,
 						 const unsigned char subpage, unsigned char *buf, const size_t size);
-int sg_modeselect(void *device, unsigned char *buf, const size_t size);
+int sg_modeselect(void *device, unsigned char *buf, const size_t size, bool save);
 static const char *_generate_product_name(const char *product_id);
 
 /* Local functions */
@@ -232,7 +235,7 @@ static int _set_lbp(void *device, bool enable)
 		buf[22] = 0;
 	}
 
-	ret = sg_modeselect(device, buf, sizeof(buf));
+	ret = sg_modeselect(device, buf, sizeof(buf), false);
 
 	if (ret == DEVICE_GOOD) {
 		if (enable) {
@@ -311,7 +314,11 @@ static int _get_dump(struct sg_data *priv, char *fname)
 	}
 
 	/* Get buffer capacity */
-	_cdb_read_buffer(priv, buf_id, cap_buf, 0, sizeof(cap_buf), 0x03);
+	ret = _cdb_read_buffer(priv, buf_id, cap_buf, 0, sizeof(cap_buf), 0x03);
+	if (ret < 0) {
+		free(dump_buf);
+		return ret;
+	}
 	data_length = (cap_buf[1] << 16) + (cap_buf[2] << 8) + (int)cap_buf[3];
 
 	/* Open dump file for write only*/
@@ -604,7 +611,7 @@ int _raw_tur(const int fd)
 
 #define _clear_por(p) _clear_por_raw((p)->dev.fd);
 
-void _clear_por_raw(const int fd)
+int _clear_por_raw(const int fd)
 {
 	int i = 0, ret = -1;
 
@@ -624,6 +631,7 @@ void _clear_por_raw(const int fd)
 		}
 		i++;
 	}
+	return ret;
 }
 
 #define _get_stable_tur_response(p) _get_stable_tur_response_raw((p)->dev.fd)
@@ -1861,15 +1869,10 @@ static int _cdb_read(void *device, char *buf, size_t size, bool sili)
 	return length;
 }
 
-static inline int _handle_block_allocation_failure(void *device, struct tc_position *pos,
-												   int *retry, char *op)
+static inline int _resolve_position_after_io_cmd_failure(void *device, struct tc_position *pos, char *op)
 {
 	int ret = 0;
 	struct tc_position tmp_pos = {0, 0};
-
-	/* Sleep 3 secs to wait garbage correction in kernel side and retry */
-	ltfsmsg(LTFS_WARN, 30277W, ++(*retry));
-	sleep(3);
 
 	ret = sg_readpos(device, &tmp_pos);
 	if (ret == DEVICE_GOOD && pos->partition == tmp_pos.partition) {
@@ -1923,11 +1926,12 @@ static inline int _handle_block_allocation_failure(void *device, struct tc_posit
 int sg_read(void *device, char *buf, size_t size,
 					struct tc_position *pos, const bool unusual_size)
 {
-	int32_t ret = -EDEV_UNKNOWN;
+ 	int32_t ret = -EDEV_UNKNOWN, ret_read = -1;
 	struct sg_data *priv = (struct sg_data*)device;
 	size_t datacount = size;
 	struct tc_position pos_retry = {0, 0};
-	int retry_count = 0;
+	int retry_count = 0, por_retry_count = 0;
+	struct timespec delay_ts = {0};
 
 	ltfs_profiler_add_entry(priv->profiler, NULL, TAPEBEND_REQ_ENTER(REQ_TC_READ));
 	ltfsmsg(LTFS_DEBUG3, 30395D, "read", size, priv->drive_serial);
@@ -1952,7 +1956,7 @@ int sg_read(void *device, char *buf, size_t size,
 	}
 
 start_read:
-	ret = _cdb_read(device, buf, datacount, unusual_size);
+	ret_read = ret = _cdb_read(device, buf, datacount, unusual_size);
 	if (ret == -EDEV_LENGTH_MISMATCH) {
 		if (pos_retry.partition || pos_retry.block) {
 			/* Return error when retry is already executed */
@@ -1984,10 +1988,37 @@ start_read:
 		priv->use_sili = false;
 		ret = _cdb_read(device, buf, datacount, unusual_size);
 	} else if (ret == -EDEV_BUFFER_ALLOCATE_ERROR && retry_count < MAX_RETRY) {
-		ret = _handle_block_allocation_failure(device, pos, &retry_count, "read");
+		ltfsmsg(LTFS_WARN, 30277W, ++retry_count);
+		struct timespec delay_ts;
+		delay_ts.tv_sec  = 3;
+		delay_ts.tv_nsec = 0;
+		nanosleep(&delay_ts, NULL); // Wait for kernel GC
+		ret = _resolve_position_after_io_cmd_failure(device, pos, "read");
 		if (ret == -EDEV_RETRY)
 			goto start_read;
+	} else if (ret == -EDEV_HOST_ERROR && por_retry_count < POR_MAX_RETRIES) {
+	  ltfsmsg(LTFS_WARN, 30298W, "read", por_retry_count);
+		por_retry_count++;
+		delay_ts.tv_sec  = 5;
+		delay_ts.tv_nsec = 0;
+		nanosleep(&delay_ts, NULL);
+		ret = _clear_por(priv);
+		if (ret == DEVICE_GOOD) {
+			ret = _resolve_position_after_io_cmd_failure(device, pos, "read");
+			/* If the original command did not reach the driver, or it reached it but after failing there is a position mismatch; retry */
+			if (ret == -EDEV_RETRY) {
+				goto start_read;
+			} else if (ret == 0) {
+			  ret_read = datacount; // This is OK? Might need to set the block instead of that
+			} else {
+	      ltfsmsg(LTFS_ERR, 30300E, ret);
+			}
+		} else {
+		  ltfsmsg(LTFS_ERR, 30299E, ret);
+		}
+		ret = ret_read;
 	}
+
 
 	if(ret == -EDEV_FILEMARK_DETECTED)
 	{
@@ -2093,12 +2124,13 @@ static int _cdb_write(void *device, uint8_t *buf, size_t size, bool *ew, bool *p
 
 int sg_write(void *device, const char *buf, size_t count, struct tc_position *pos)
 {
-	int ret, ret_fo;
+	int ret, ret_fo, ret_write = -1;
 	bool ew = false, pew = false;
 	struct sg_data *priv = (struct sg_data*)device;
 	struct tc_position cur_pos;
 	size_t datacount = count;
-	int retry_count = 0;
+	int retry_count = 0, por_retry_count = 0;
+	struct timespec delay_ts = {0};
 
 	ltfs_profiler_add_entry(priv->profiler, NULL, TAPEBEND_REQ_ENTER(REQ_TC_WRITE));
 
@@ -2128,7 +2160,7 @@ int sg_write(void *device, const char *buf, size_t count, struct tc_position *po
 	}
 
 start_write:
-	ret = _cdb_write(device, (uint8_t *)buf, datacount, &ew, &pew);
+	ret_write = ret = _cdb_write(device, (uint8_t *)buf, datacount, &ew, &pew);
 	if (ret == DEVICE_GOOD) {
 		pos->block++;
 		pos->early_warning = ew;
@@ -2146,9 +2178,34 @@ start_write:
 				ret = -EDEV_POR_OR_BUS_RESET;
 		}
 	} else if (ret == -EDEV_BUFFER_ALLOCATE_ERROR && retry_count < MAX_RETRY) {
-		ret = _handle_block_allocation_failure(device, pos, &retry_count, "write");
+		ltfsmsg(LTFS_WARN, 30277W, ++retry_count);
+		delay_ts.tv_sec  = 3;
+		delay_ts.tv_nsec = 0;
+		nanosleep(&delay_ts, NULL); // Wait for kernel GC
+		ret = _resolve_position_after_io_cmd_failure(device, pos, "write");
 		if (ret == -EDEV_RETRY)
 			goto start_write;
+	} else if (ret == -EDEV_HOST_ERROR && por_retry_count < POR_MAX_RETRIES) {
+    ltfsmsg(LTFS_WARN, 30298W, "write", por_retry_count);
+		por_retry_count++;
+		delay_ts.tv_sec  = 5;
+		delay_ts.tv_nsec = 0;
+		nanosleep(&delay_ts, NULL);
+		ret = _clear_por(priv);
+		if (ret == DEVICE_GOOD) {
+			ret = _resolve_position_after_io_cmd_failure(device, pos, "write");
+			/* If the original command did not reach the driver, or it reached it but after failing there is a position mismatch; retry */
+			if (ret == -EDEV_RETRY) {
+				goto start_write;
+			} else if (ret == 0) {
+			  ret_write = datacount; // This is OK? Might need to set the blocksize instead of that
+			} else {
+	      ltfsmsg(LTFS_ERR, 30300E, ret);
+			}
+		} else {
+		  ltfsmsg(LTFS_ERR, 30299E, ret);
+		}
+		ret = ret_write;
 	}
 
 	ltfs_profiler_add_entry(priv->profiler, NULL, TAPEBEND_REQ_EXIT(REQ_TC_WRITE));
@@ -2393,7 +2450,7 @@ int sg_locate(void *device, struct tc_position dest, struct tc_position *pos)
 
 	ret = sg_issue_cdb_command(&priv->dev, &req, &msg);
 	if (ret < 0){
-		if (dest.block == TAPE_BLOCK_MAX && ret == -EDEV_EOD_DETECTED) {
+		if (dest.block == TAPE_BLOCK_MAX && (ret == -EDEV_EOD_DETECTED || ret == -EDEV_EOD_NOT_FOUND))  {
 			ltfsmsg(LTFS_DEBUG, 30224D, "Locate");
 			ret = DEVICE_GOOD;
 		} else {
@@ -2913,7 +2970,7 @@ int sg_setcap(void *device, uint16_t proportion)
 		buf[27] |= 0x01;
 		buf[28]  = 0x00;
 
-		ret = sg_modeselect(device, buf, sizeof(buf));
+		ret = sg_modeselect(device, buf, sizeof(buf), false);
 	} else {
 		/* Zero out the CDB and the result buffer */
 		ret = init_sg_io_header(&req);
@@ -3031,7 +3088,8 @@ int sg_remaining_capacity(void *device, struct tc_remaining_cap *cap)
 
 	memset(buffer, 0, LOGSENSEPAGE);
 
-	if (IS_LTO(priv->drive_type) && (DRIVE_GEN(priv->drive_type) == 0x05)) {
+	if ((IS_LTO(priv->drive_type) && (DRIVE_GEN(priv->drive_type) == 0x05)) ||
+		(priv->vendor == VENDOR_HP && IS_LTO(priv->drive_type) && (DRIVE_GEN(priv->drive_type) == 0x06))) {
 		/* Use LogPage 0x31 */
 		ret = sg_logsense(device, (uint8_t)LOG_TAPECAPACITY, (uint8_t)0, (void *)buffer, LOGSENSEPAGE);
 		if(ret < 0)
@@ -3297,7 +3355,7 @@ int sg_modesense(void *device, const unsigned char page, const TC_MP_PC_TYPE pc,
 	return ret;
 }
 
-int sg_modeselect(void *device, unsigned char *buf, const size_t size)
+int sg_modeselect(void *device, unsigned char *buf, const size_t size, bool save)
 {
 	int ret = -EDEV_UNKNOWN;
 	int ret_ep = DEVICE_GOOD;
@@ -3323,7 +3381,15 @@ int sg_modeselect(void *device, unsigned char *buf, const size_t size)
 
 	/* Build CDB */
 	cdb[0] = MODE_SELECT10;
-	cdb[1] = 0x10; /* Set PF bit */
+	/*
+	*  Set PF and SP bit
+	* NOTE: Not all modepages support SP bit.
+	* The SCSI reference says:
+	*     • SP (Save Pages): Only allowed to be set to one when explicitly mentioned in the description of the
+	*       specific mode page
+	* Right now SDE and LE does not set any non savable pages, but this could change.
+	* */
+	cdb[1] = 0x10 | (save? 1 : 0);
 	ltfs_u16tobe(cdb + 7, size);
 
 	timeout = get_timeout(priv->timeouts, cdb[0]);
@@ -3739,7 +3805,7 @@ int sg_set_compression(void *device, const bool enable_compression, struct tc_po
 	else
 		buf[18] = buf[18] & 0x7E;
 
-	ret = sg_modeselect(device, buf, sizeof(buf));
+	ret = sg_modeselect(device, buf, sizeof(buf), false);
 
 	ltfs_profiler_add_entry(priv->profiler, NULL, TAPEBEND_REQ_EXIT(REQ_TC_SETCOMPRS));
 
@@ -3769,7 +3835,7 @@ int sg_set_default(void *device)
 		buf[1]  = 0x00;
 		buf[24] = 0x0C;
 
-		ret = sg_modeselect(device, buf, sizeof(buf));
+		ret = sg_modeselect(device, buf, sizeof(buf), false);
 		if (ret < 0) {
 			ltfs_profiler_add_entry(priv->profiler, NULL, TAPEBEND_REQ_EXIT(REQ_TC_SETDEFAULT));
 			return ret;
