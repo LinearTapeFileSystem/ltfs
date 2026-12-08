@@ -1933,9 +1933,9 @@ int filedebug_get_xattr(void *device, const char *name, char **buf)
 	int ret = -LTFS_NO_XATTR;
 
 	if (!strcmp(name, "ltfs.vendor.IBM.seekLatency")) {
-		ret = asprintf(buf, "%lds%ldns",
-			state->accumulated_delay.tv_sec,
-			state->accumulated_delay.tv_nsec);
+		ret = asprintf(buf, "%llds%ldns",
+			(long long)state->accumulated_delay.tv_sec,
+			(long)state->accumulated_delay.tv_nsec);
 		if (ret < 0) {
 			ltfsmsg(LTFS_ERR, 10001E, "get_xattr buffer");
 			ret = -LTFS_NO_MEMORY;
