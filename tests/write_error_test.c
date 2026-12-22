@@ -195,6 +195,23 @@ static void test_flush_of_all_files(struct libltfs_plugin *scheduler, int error)
 	close_volume(vol);
 }
 
+static void test_close_of_another_handle(struct libltfs_plugin *scheduler, int error)
+{
+	struct fake_tape tape = { .error = error };
+	struct ltfs_volume *vol = open_volume(&tape, scheduler);
+	struct dentry *d = open_file(vol);
+
+	write_file(d, vol);
+	CHECK(ltfs_fsops_flush(NULL, false, vol) == error);
+	ltfs_fsraw_get_dentry(d, vol);
+	CHECK(ltfs_fsops_close(d, false, false, true, vol) == 0);
+	CHECK(ltfs_fsops_flush(d, false, vol) == error);
+	CHECK(ltfs_fsops_close(d, true, false, true, vol) == 0);
+
+	fs_release_dentry(d);
+	close_volume(vol);
+}
+
 int main(int argc, char **argv)
 {
 	struct libltfs_plugin scheduler = { 0 };
@@ -217,6 +234,8 @@ int main(int argc, char **argv)
 	test_next_write(&scheduler, -LTFS_NO_SPACE);
 	test_flush_of_all_files(&scheduler, -EDEV_HARDWARE_ERROR);
 	test_flush_of_all_files(&scheduler, -LTFS_NO_SPACE);
+	test_close_of_another_handle(&scheduler, -EDEV_HARDWARE_ERROR);
+	test_close_of_another_handle(&scheduler, -LTFS_NO_SPACE);
 
 	ltfs_finish();
 	printf("%d failed checks\n", failures);

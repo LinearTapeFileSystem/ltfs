@@ -449,7 +449,7 @@ int unified_open(const char *path, bool open_write, struct dentry **dentry, void
  */
 int unified_close(struct dentry *d, bool flush, void *iosched_handle)
 {
-	int write_error, ret = 0;
+	int ret = 0;
 	struct unified_data *priv = iosched_handle;
 
 	CHECK_ARG_NULL(d, -LTFS_NULL_ARG);
@@ -460,7 +460,6 @@ int unified_close(struct dentry *d, bool flush, void *iosched_handle)
 	ltfs_mutex_lock(&d->iosched_lock);
 	if (flush)
 		ret = _unified_flush_unlocked(d, priv);
-	write_error = _unified_get_write_error(d->iosched_priv);
 	_unified_free_dentry_priv_conditional(d, 3, priv);
 	ltfs_mutex_unlock(&d->iosched_lock);
 	releaseread_mrsw(&priv->lock);
@@ -469,7 +468,7 @@ int unified_close(struct dentry *d, bool flush, void *iosched_handle)
 	 * outstanding when the close request started have been issued. */
 	ltfs_fsraw_close(d);
 	ltfs_profiler_add_entry(priv->profiler, &priv->proflock, IOSCHED_REQ_EXIT(REQ_IOS_CLOSE));
-	return ret ? ret : write_error ? write_error : 0;
+	return ret;
 }
 
 /**
