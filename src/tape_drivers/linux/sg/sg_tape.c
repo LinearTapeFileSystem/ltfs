@@ -1915,10 +1915,13 @@ static inline int _resolve_position_after_io_cmd_failure(void *device, struct tc
 					(unsigned int)tmp_pos.partition, (unsigned long long)tmp_pos.block);
 			ret = -EDEV_BUFFER_ALLOCATE_ERROR;
 		}
-	} else
+	} else {
 		ltfsmsg(LTFS_WARN, 30281W, op, ret,
 				(unsigned int)pos->partition, (unsigned long long)pos->block,
 				(unsigned int)tmp_pos.partition, (unsigned long long)tmp_pos.block);
+		if (!ret)
+			ret = -EDEV_POR_OR_BUS_RESET;
+	}
 
 	return ret;
 }
@@ -2008,8 +2011,8 @@ start_read:
 			/* If the original command did not reach the driver, or it reached it but after failing there is a position mismatch; retry */
 			if (ret == -EDEV_RETRY) {
 				goto start_read;
-			} else if (ret == 0) {
-			  ret_read = datacount; // This is OK? Might need to set the block instead of that
+			} else if (ret == -EDEV_POR_OR_BUS_RESET) {
+				ret_read = ret;
 			} else {
 	      ltfsmsg(LTFS_ERR, 30300E, ret);
 			}
@@ -2197,8 +2200,8 @@ start_write:
 			/* If the original command did not reach the driver, or it reached it but after failing there is a position mismatch; retry */
 			if (ret == -EDEV_RETRY) {
 				goto start_write;
-			} else if (ret == 0) {
-			  ret_write = datacount; // This is OK? Might need to set the blocksize instead of that
+			} else if (ret == -EDEV_POR_OR_BUS_RESET) {
+				ret_write = ret;
 			} else {
 	      ltfsmsg(LTFS_ERR, 30300E, ret);
 			}

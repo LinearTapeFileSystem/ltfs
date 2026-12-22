@@ -59,6 +59,15 @@
 #include "tape.h"
 #include "dcache.h"
 
+#define MAX_REVAL_COUNT (3)
+
+static void _refuse_writes(struct device_data *dev)
+{
+	ltfs_mutex_lock(&dev->read_only_flag_mutex);
+	dev->write_error = true;
+	ltfs_mutex_unlock(&dev->read_only_flag_mutex);
+}
+
 int ltfs_fsraw_open(const char *path, bool open_write, struct dentry **d, struct ltfs_volume *vol)
 {
 	int ret;
@@ -242,7 +251,7 @@ out_unlock:
 int ltfs_fsraw_write_data(char partition, const char *buf, size_t count, uint64_t repetitions,
 	tape_block_t *startblock, struct ltfs_volume *vol)
 {
-	int ret;
+	int ret, ret_reval, reval_count = 0;
 
 	CHECK_ARG_NULL(buf, -LTFS_NULL_ARG);
 	CHECK_ARG_NULL(vol, -LTFS_NULL_ARG);
@@ -253,10 +262,14 @@ start:
 		return ret;
 	ret = _ltfs_fsraw_write_data_unlocked(partition, buf, count, repetitions, startblock, vol);
 	if (ret == -LTFS_DEVICE_FENCED || NEED_REVAL(ret)) {
-		ret = (ret == -LTFS_DEVICE_FENCED) ?
+		ret_reval = (ret == -LTFS_DEVICE_FENCED) ?
 			ltfs_wait_revalidation(vol) : ltfs_revalidate(false, vol);
-		if (ret == 0)
+		if (ret_reval == 0 && (ret == -LTFS_DEVICE_FENCED || ++reval_count < MAX_REVAL_COUNT))
 			goto start;
+		if (ret_reval < 0)
+			ret = ret_reval;
+		else
+			_refuse_writes(vol->device);
 	} else if (IS_UNEXPECTED_MOVE(ret)) {
 		vol->reval = -LTFS_REVAL_FAILED;
 		releaseread_mrsw(&vol->lock);
@@ -499,7 +512,7 @@ int ltfs_fsraw_cleanup_extent(struct dentry *d, struct tc_position err_pos, unsi
 int ltfs_fsraw_write(struct dentry *d, const char *buf, size_t count, off_t offset, char partition,
 	bool update_time, struct ltfs_volume *vol)
 {
-	int ret;
+	int ret, ret_reval, reval_count = 0;
 	struct extent_info tmpext;
 	struct tape_offset logical_start = { .partition = partition, .block = 0 };
 
@@ -516,10 +529,13 @@ start:
 		return ret;
 	ret = _ltfs_fsraw_write_data_unlocked(partition, buf, count, 1, &logical_start.block, vol);
 	if (ret == -LTFS_DEVICE_FENCED || NEED_REVAL(ret)) {
-		ret = (ret == -LTFS_DEVICE_FENCED) ?
+		ret_reval = (ret == -LTFS_DEVICE_FENCED) ?
 			ltfs_wait_revalidation(vol) : ltfs_revalidate(false, vol);
-		if (ret == 0)
+		if (ret_reval == 0 && (ret == -LTFS_DEVICE_FENCED || ++reval_count < MAX_REVAL_COUNT))
 			goto start;
+		if (ret_reval < 0)
+			return ret_reval;
+		_refuse_writes(vol->device);
 		return ret;
 	} else if (IS_UNEXPECTED_MOVE(ret)) {
 		vol->reval = -LTFS_REVAL_FAILED;
@@ -548,7 +564,7 @@ start:
 ssize_t ltfs_fsraw_read(struct dentry *d, char *buf, size_t count, off_t offset,
 	struct ltfs_volume *vol)
 {
-	int ret;
+	int ret, ret_reval, reval_count = 0;
 	uint64_t next_off, last_off;
 	ssize_t nread, ncopy;
 	size_t read_count;
@@ -737,9 +753,11 @@ out_unlock:
 	if (NEED_REVAL(ret)) {
 		tape_start_fence(vol->device);
 		tape_device_unlock(vol->device);
-		ret = ltfs_revalidate(false, vol);
-		if (ret == 0)
+		ret_reval = ltfs_revalidate(false, vol);
+		if (ret_reval == 0 && ++reval_count < MAX_REVAL_COUNT)
 			goto start;
+		if (ret_reval < 0)
+			ret = ret_reval;
 	} else if (IS_UNEXPECTED_MOVE(ret)) {
 		vol->reval = -LTFS_REVAL_FAILED;
 		tape_device_unlock(vol->device);
