@@ -1476,10 +1476,13 @@ static inline int _handle_block_allocation_failure(void *device, struct tc_posit
 					(unsigned int)tmp_pos.partition, (unsigned long long)tmp_pos.block);
 			ret = -EDEV_BUFFER_ALLOCATE_ERROR;
 		}
-	} else
+	} else {
 		ltfsmsg(LTFS_WARN, 30281W, op, ret,
 				(unsigned int)pos->partition, (unsigned long long)pos->block,
 				(unsigned int)tmp_pos.partition, (unsigned long long)tmp_pos.block);
+		if (!ret)
+			ret = -EDEV_POR_OR_BUS_RESET;
+	}
 
 	return ret;
 }

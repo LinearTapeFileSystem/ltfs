@@ -2081,6 +2081,9 @@ int tape_recover_eod_status(struct device_data *dev, void * const kmi_handle)
 	free(buf);
 	buf = NULL;
 
+	if (NEED_REVAL(ret))
+		return ret;
+
 	/* Read position to specify the erase position */
 	ret = dev->backend->readpos(dev->backend_data, &eod_pos);
 	if (ret < 0) {
