@@ -6,6 +6,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/helpers/fsops_helper.c")
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/helpers")
 endif()
 
+if(TARGET libiosched-unified)
+    add_executable(write_error_test write_error_test.c)
+    target_link_libraries(write_error_test PRIVATE ltfs ${CMAKE_DL_LIBS})
+    add_test(NAME write_error COMMAND write_error_test $<TARGET_FILE:libiosched-unified>)
+endif()
+
 file(GLOB _test_scripts CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/t/*.sh")
 foreach(_path ${_test_scripts})
     get_filename_component(_t "${_path}" NAME_WE)

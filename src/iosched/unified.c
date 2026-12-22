@@ -252,6 +252,7 @@ void _unified_unset_write_ip(struct dentry_priv *dpr, struct unified_data *priv)
 void _unified_handle_write_error(ssize_t write_ret, struct write_request *req,
 	struct dentry_priv *dpr, struct unified_data *priv);
 int _unified_get_write_error(struct dentry_priv *dpr);
+void _unified_set_write_error(int write_error, struct dentry_priv *dpr);
 int _unified_write_index_after_perm(int write_ret, struct unified_data *priv);
 
 /**
@@ -448,7 +449,7 @@ int unified_open(const char *path, bool open_write, struct dentry **dentry, void
  */
 int unified_close(struct dentry *d, bool flush, void *iosched_handle)
 {
-	int write_error, ret = 0;
+	int ret = 0;
 	struct unified_data *priv = iosched_handle;
 
 	CHECK_ARG_NULL(d, -LTFS_NULL_ARG);
@@ -459,7 +460,6 @@ int unified_close(struct dentry *d, bool flush, void *iosched_handle)
 	ltfs_mutex_lock(&d->iosched_lock);
 	if (flush)
 		ret = _unified_flush_unlocked(d, priv);
-	write_error = _unified_get_write_error(d->iosched_priv);
 	_unified_free_dentry_priv_conditional(d, 3, priv);
 	ltfs_mutex_unlock(&d->iosched_lock);
 	releaseread_mrsw(&priv->lock);
@@ -468,7 +468,7 @@ int unified_close(struct dentry *d, bool flush, void *iosched_handle)
 	 * outstanding when the close request started have been issued. */
 	ltfs_fsraw_close(d);
 	ltfs_profiler_add_entry(priv->profiler, &priv->proflock, IOSCHED_REQ_EXIT(REQ_IOS_CLOSE));
-	return ret ? ret : write_error ? write_error : 0;
+	return ret;
 }
 
 /**
@@ -2004,6 +2004,7 @@ int _unified_flush_all(struct unified_data *priv)
 		TAILQ_FOREACH_SAFE(dpr, &priv->dp_queue, dp_queue, aux) {
 			ret = _unified_flush_unlocked(dpr->dentry, priv);
 			if (ret < 0) {
+				_unified_set_write_error(ret, dpr);
 				ltfsmsg(LTFS_ERR, 13020E, dpr->dentry->platform_safe_name, ret);
 				releasewrite_mrsw(&priv->lock);
 				return ret;
@@ -2015,6 +2016,7 @@ int _unified_flush_all(struct unified_data *priv)
 		TAILQ_FOREACH_SAFE(dpr, &priv->working_set, working_set, aux) {
 			ret = _unified_flush_unlocked(dpr->dentry, priv);
 			if (ret < 0) {
+				_unified_set_write_error(ret, dpr);
 				ltfsmsg(LTFS_ERR, 13020E, dpr->dentry->platform_safe_name, ret);
 				releasewrite_mrsw(&priv->lock);
 				return ret;
@@ -2181,12 +2183,8 @@ void _unified_handle_write_error(ssize_t write_ret, struct write_request *failed
 	 * an out of space error. That is not a hard failure, as the data is known to be on the DP
 	 * at that point. Other IP errors are worth reporting because they may affect LTFS' ability
 	 * to make the volume consistent. */
-	if (! (failed_req->state == REQUEST_IP && (write_ret == -LTFS_NO_SPACE || write_ret == -LTFS_LESS_SPACE))) {
-		ltfs_mutex_lock(&dpr->write_error_lock);
-		if (dpr->write_error == 0)
-			dpr->write_error = write_ret;
-		ltfs_mutex_unlock(&dpr->write_error_lock);
-	}
+	if (! (failed_req->state == REQUEST_IP && (write_ret == -LTFS_NO_SPACE || write_ret == -LTFS_LESS_SPACE)))
+		_unified_set_write_error(write_ret, dpr);
 
 	/* Clear requests for the partition that experienced the error. Also clear requests
 	 * for the other partition if the file system is in read-only mode or if the other
@@ -2248,6 +2246,14 @@ int _unified_get_write_error(struct dentry_priv *dpr)
 	}
 
 	return ret;
+}
+
+void _unified_set_write_error(int write_error, struct dentry_priv *dpr)
+{
+	ltfs_mutex_lock(&dpr->write_error_lock);
+	if (dpr->write_error == 0)
+		dpr->write_error = write_error;
+	ltfs_mutex_unlock(&dpr->write_error_lock);
 }
 
 int _unified_write_index_after_perm(int write_ret, struct unified_data *priv)
