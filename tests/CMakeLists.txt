@@ -14,3 +14,7 @@ foreach(_path ${_test_scripts})
         SKIP_RETURN_CODE 77
         ENVIRONMENT "top_srcdir=${CMAKE_SOURCE_DIR};top_builddir=${CMAKE_BINARY_DIR}")
 endforeach()
+
+add_executable(read_error_test read_error_test.c)
+target_link_libraries(read_error_test PRIVATE ltfs)
+add_test(NAME read_error COMMAND read_error_test)

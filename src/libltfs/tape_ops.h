@@ -103,6 +103,7 @@ typedef struct tc_position {
 } tape_position;
 
 #define TAPE_BLOCK_MAX (0xFFFFFFFFFFFFFFFFLL)
+#define TAPE_BLOCK_UNKNOWN (0x7FFFFFFFFFFFFFFFLL)
 
 struct tc_inq {
 	unsigned int  devicetype;

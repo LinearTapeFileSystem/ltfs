@@ -1390,8 +1390,10 @@ ssize_t tape_read(struct device_data *dev, char *buf, size_t count, const bool u
 
 	if (ret == -EDEV_CRYPTO_ERROR || ret == -EDEV_KEY_REQUIRED)
 		ltfsmsg(LTFS_WARN, 17192W);
-	if (ret < 0)
+	if (ret < 0) {
 		ltfsmsg(LTFS_ERR, 12049E, (int)ret);
+		dev->position.block = TAPE_BLOCK_UNKNOWN;
+	}
 	return ret;
 }
 

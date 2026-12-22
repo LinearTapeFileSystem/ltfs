@@ -683,6 +683,8 @@ start:
 					}
 
 				} else {
+					/* A failed read can overwrite last_block */
+					vol->last_pos.partition = 0;
 					if (blocksize == blockbytes)
 						nread = tape_read(vol->device, vol->last_block, blocksize, false,
 							vol->kmi_handle);
